@@ -1,0 +1,26 @@
+name: doi-cio-chay-may-chu
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: doi-cio
+  cancel-in-progress: false
+jobs:
+  chay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chay doi (chi gia lap)
+        run: |
+          cp runner.txt runner.js
+          node runner.js
+      - name: Ghi so
+        run: |
+          git config user.name "doi-cio-bot"
+          git config user.email "doi-cio-bot@users.noreply.github.com"
+          git add state.json
+          if git diff --cached --quiet; then echo "Khong co thay doi"; else git commit -m "Cap nhat so gia lap" && git push; fi
