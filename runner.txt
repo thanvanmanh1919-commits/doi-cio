@@ -354,6 +354,80 @@ const INTEL = (function () { const module = { exports: {} };
 });
 
 return module.exports; })();
+const RADAR = (function () { const module = { exports: {} };
+/* Radar thị trường của đội CIO: theo dõi TOÀN BỘ cặp /USDT trên OKX, chia nhóm Top, Meme, Cổ phiếu token hóa.
+   Chỉ ĐỌC dữ liệu công khai. Chỉ nhóm Top (thanh khoản cao) được đội giao dịch giả lập; Meme và Cổ phiếu chỉ QUAN SÁT.
+   Chạy được cả trong app (trình duyệt) và trên máy chủ GitHub (Node). */
+(function (root, factory) { if (typeof module === "object" && module.exports) module.exports = factory(); else root.RADAR = factory(); })(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  var CFG = { minVol: { top: 5e6, meme: 3e5, stock: 1e5 }, topN: 30, watchN: 15, listN: 5, moverN: 3 };
+  var URL = "https://www.okx.com/api/v5/market/tickers?instType=SPOT";
+  /* Stablecoin: không theo dõi như tài sản rủi ro */
+  var STABLE = { USDC: 1, DAI: 1, TUSD: 1, FDUSD: 1, USDE: 1, USDG: 1, PYUSD: 1, USDD: 1, EURC: 1, USDP: 1, USDS: 1, XUSD: 1, RLUSD: 1, BUIDL: 1 };
+  /* Meme: danh sách tự lập (sàn không gắn nhãn meme), có thể thiếu coin mới */
+  var MEME = {}; ("DOGE SHIB PEPE BONK WIF FLOKI TRUMP MEME BOME PNUT POPCAT MOG BRETT TURBO NEIRO ACT GOAT FARTCOIN PENGU MEW MOODENG CAT DOGS HMSTR BABYDOGE WEN SLERF MYRO GIGA SPX FWOG CHILLGUY USELESS LADYS 1000SATS MELANIA BAN PONKE TOSHI DEGEN SATS RATS AIXBT TST MUBARAK BROCCOLI PUMP").split(" ").forEach(function (x) { MEME[x] = 1; });
+  var STOCK_RE = /^x[A-Z][A-Z0-9]{0,6}$/;            /* OKX: cổ phiếu token hóa có tiền tố x thường, ví dụ xAAPL, xTSLA */
+
+  function num(x) { var n = parseFloat(x); return isFinite(n) ? n : null; }
+  function rp(x) { return +x.toPrecision(6); }
+  function classify(base, last, hi, lo) {
+    if (STOCK_RE.test(base)) return "stock";
+    var B = String(base).toUpperCase();
+    if (STABLE[B]) return "stable";
+    if (last != null && hi != null && lo != null && last > 0.97 && last < 1.03 && lo > 0 && hi / lo < 1.006) return "stable";   /* neo giá 1 USD */
+    if (MEME[B]) return "meme";
+    return "top";
+  }
+  /* json của OKX -> [{inst, base, last, ch, vol, cat}] chỉ cặp USDT */
+  function rows(j) {
+    if (!j || String(j.code) !== "0" || !Array.isArray(j.data)) throw new Error("định dạng danh sách giá OKX lạ");
+    var out = [];
+    j.data.forEach(function (x) {
+      var id = String(x.instId || ""); if (!/-USDT$/.test(id)) return;
+      var base = id.slice(0, -5), last = num(x.last), op = num(x.open24h), hi = num(x.high24h), lo = num(x.low24h), vol = num(x.volCcy24h);
+      if (!(last > 0) || vol == null) return;
+      out.push({ inst: id, base: base, last: last, ch: op > 0 ? last / op - 1 : 0, vol: vol, cat: classify(base, last, hi, lo) });
+    });
+    return out;
+  }
+  function byVol(a) { return a.slice().sort(function (p, q) { return q.vol - p.vol; }); }
+  function pick(list, minVol) { return list.filter(function (r) { return r.vol >= minVol; }); }
+  function brief(r) { return { s: r.base, p: rp(r.last), ch: +r.ch.toFixed(4), v: Math.round(r.vol) }; }
+  /* tóm tắt từng nhóm: nhiều giao dịch nhất, tăng mạnh, giảm mạnh (chỉ tính mã đủ thanh khoản tối thiểu của nhóm) */
+  function summarize(rs) {
+    var out = { n: { pairs: rs.length, top: 0, meme: 0, stock: 0, stable: 0 }, g: {} };
+    ["top", "meme", "stock"].forEach(function (c) {
+      var all = rs.filter(function (r) { return r.cat === c; }), ok = pick(all, CFG.minVol[c]);
+      out.n[c] = all.length;
+      var byCh = ok.slice().sort(function (p, q) { return q.ch - p.ch; });
+      out.g[c] = { act: byVol(ok).slice(0, CFG.listN).map(brief), up: byCh.slice(0, CFG.moverN).map(brief), down: byCh.slice(-CFG.moverN).reverse().filter(function (r) { return r.ch < 0; }).map(brief) };
+    });
+    out.n.stable = rs.filter(function (r) { return r.cat === "stable"; }).length;
+    return out;
+  }
+  /* danh sách coin đội GIAO DỊCH giả lập: top N theo khối lượng, cộng nhóm cốt lõi cũ (không bao giờ bỏ BTC) */
+  function tradeUniverse(rs, core) {
+    var top = byVol(pick(rs.filter(function (r) { return r.cat === "top"; }), CFG.minVol.top)).slice(0, CFG.topN).map(function (r) { return r.base; });
+    var u = []; top.concat(core || []).concat(["BTC"]).forEach(function (b) { if (u.indexOf(b) < 0) u.push(b); });
+    return u;
+  }
+  /* danh sách QUAN SÁT (không giao dịch): meme và cổ phiếu token hóa thanh khoản tốt nhất */
+  function watchList(rs) {
+    var o = {}; ["meme", "stock"].forEach(function (c) { o[c] = byVol(pick(rs.filter(function (r) { return r.cat === c; }), CFG.minVol[c])).slice(0, CFG.watchN).map(function (r) { return r.base; }); });
+    return o;
+  }
+  /* quét tín hiệu 4h cho nhóm quan sát bằng cùng chiến lược của đội. okxCandles(base) -> Promise<[{t,o,h,l,c,v}]> (đã đóng) */
+  function watchScan(rs, wl, okxCandles, signalLast, nowIso, H4ms) {
+    var jobs = []; ["meme", "stock"].forEach(function (c) { (wl[c] || []).forEach(function (b) { jobs.push({ c: c, b: b }); }); });
+    var res = [];
+    return Promise.all(jobs.map(function (j) {
+      return okxCandles(j.b).then(function (a) { var s = signalLast(a); if (s) res.push({ sym: j.b, cat: j.c, kieu: s.kieu, diem: +s.diem.toFixed(2), price: rp(s.close), t: nowIso }); }, function () { });
+    })).then(function () { res.sort(function (p, q) { return q.diem - p.diem; }); return res; });
+  }
+  return { CFG: CFG, URL: URL, MEME: MEME, STOCK_RE: STOCK_RE, classify: classify, rows: rows, summarize: summarize, tradeUniverse: tradeUniverse, watchList: watchList, watchScan: watchScan };
+});
+
+return module.exports; })();
 /* Chạy trên máy chủ GitHub Actions mỗi 15 phút: canh lệnh, quét thị trường mỗi nến 4 giờ, ghi sổ state.json. Chỉ GIẢ LẬP. */
 const fs = require("fs");
 const STATE = "state.json", STOPF = "dung_khan_cap.txt";
@@ -385,8 +459,12 @@ async function main() {
   const before = strip();
   const stop = fs.existsSync(STOPF) && /STOP/i.test(fs.readFileSync(STOPF, "utf8"));
   if (stop !== !!S.kill) { S.kill = stop; CIO.note(S, "Quản lý rủi ro", stop ? "File dung_khan_cap.txt có chữ STOP: DỪNG KHẨN, không mở lệnh mới" : "Đã bỏ dừng khẩn (file STOP không còn)", nowIso); }
-  const coins = new Set(CIO.UNIVERSE); S.positions.forEach((p) => coins.add(baseOf(p.sym)));
-  const px = {}; await Promise.all([...coins].map(async (b) => { px[b] = await ticker(b); }));
+  /* radar: một yêu cầu lấy toàn bộ cặp USDT trên OKX. Lỗi thì quay về nhóm 14 coin cốt lõi */
+  let rs = null, uni = CIO.UNIVERSE.slice();
+  try { rs = RADAR.rows(await getJ(RADAR.URL)); uni = RADAR.tradeUniverse(rs, CIO.UNIVERSE); } catch (e) { rs = null; }
+  const coins = new Set(uni); S.positions.forEach((p) => coins.add(baseOf(p.sym)));
+  const px = {}; if (rs) rs.forEach((r) => { if (coins.has(r.base)) px[r.base] = r.last; });
+  await Promise.all([...coins].filter((b) => px[b] == null).map(async (b) => { px[b] = await ticker(b); }));
   const got = Object.values(px).filter((x) => x != null).length;
   /* tình báo: chỉ số CMC, thông báo Binance/OKX, lịch vĩ mô. Lỗi ở đây không bao giờ làm hỏng phần giao dịch */
   let intelInfo = "bo qua";
@@ -395,13 +473,26 @@ async function main() {
     S.intel = INTEL.merge(S.intel, nu, nowMs);
     intelInfo = Object.keys(nu.src).map((k) => k + ":" + (nu.src[k].ok ? "ok" : "loi")).join(" ");
   } catch (e) { intelInfo = "loi " + (e && e.message); }
-  const ctx = { nowMs, klines, price: (b) => (px[b] == null ? null : px[b]), gate: (st, n) => INTEL.gate(st.intel, n, CIO.UNIVERSE) };
+  const ctx = { nowMs, klines, universe: uni, price: (b) => (px[b] == null ? null : px[b]), gate: (st, n) => INTEL.gate(st.intel, n, CIO.UNIVERSE) };
   const closed = await CIO.checkPositions(S, ctx);
   const scan = await CIO.scanTick(S, ctx);
+  /* quan sát (KHÔNG giao dịch) meme và cổ phiếu token hóa, một lần mỗi nến 4 giờ, trong 60 phút đầu của nến */
+  let radarInfo = rs ? rs.length + " cap" : "loi";
+  try {
+    const H4 = 4 * 3600e3, nen = Math.floor(nowMs / H4);
+    if (rs && (!S.radar || (S.radar.lastNen || 0) < nen) && nowMs - nen * H4 <= 3600e3) {
+      const okxC = async (b) => { const j = await getJ("https://www.okx.com/api/v5/market/candles?instId=" + b + "-USDT&bar=4H&limit=100"); return rows((j.data || []).slice().reverse()).filter((k) => k.t + H4 <= nowMs); };
+      const sum = RADAR.summarize(rs), wl = RADAR.watchList(rs);
+      const list = await RADAR.watchScan(rs, wl, okxC, CIO.signalLast, nowIso, H4);
+      S.radar = { t: nowIso, lastNen: nen, n: sum.n, wl, watch: list };
+      CIO.note(S, "Trinh sát", "Radar: theo dõi " + sum.n.pairs + " cặp USDT trên OKX (top " + sum.n.top + ", meme " + sum.n.meme + ", cổ phiếu token hóa " + sum.n.stock + "). Quan sát " + (wl.meme.length + wl.stock.length) + " mã meme và cổ phiếu: " + list.length + " tín hiệu (chỉ quan sát, không giao dịch)", nowIso);
+      radarInfo += " quanSat:" + list.length;
+    }
+  } catch (e) { radarInfo += " loi:" + (e && e.message); }
   const changed = strip() !== before;
   if (!S.meta) S.meta = {};
   const stale = !S.meta.t || nowMs - new Date(S.meta.t).getTime() > 6 * 3600e3;
   if (changed || stale) { S.meta.t = nowIso; S.meta.runner = "github-actions"; fs.writeFileSync(STATE, JSON.stringify(S)); }
-  console.log(JSON.stringify({ tinhBao: intelInfo, gia: got + "/" + coins.size, daDong: closed, quet: scan, ghiSo: changed || stale, vonUSD: +S.capital.toFixed(2), lenhMo: S.positions.length, dungKhan: S.kill }));
+  console.log(JSON.stringify({ radar: radarInfo, tinhBao: intelInfo, gia: got + "/" + coins.size, daDong: closed, quet: scan, ghiSo: changed || stale, vonUSD: +S.capital.toFixed(2), lenhMo: S.positions.length, dungKhan: S.kill }));
 }
 module.exports = main();

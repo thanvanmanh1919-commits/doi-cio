@@ -159,6 +159,8 @@ th{color:var(--muted);font-weight:600;font-size:12.5px}
 .t-tr:first-of-type{border-top:0}
 .t-chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin:10px 0}
 .t-chip{border:1px solid var(--t-line);border-radius:9px;padding:7px 10px;min-width:0}.t-chip small{display:block;color:var(--t-mut);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase}.t-chip b{font-size:13.5px;overflow-wrap:anywhere}
+.t-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.t-tb{background:transparent;border:1px solid var(--t-line);color:var(--t-mut);border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer;min-height:36px}.t-tb.on{color:var(--t-acc);border-color:var(--t-acc)}
+.t-rw{display:grid;grid-template-columns:1fr auto 64px;gap:8px;padding:6px 0;border-top:1px solid var(--t-line);font-size:12.5px}.t-rw b{overflow-wrap:anywhere}.t-rw span{text-align:right}
 .t-sub{margin:12px 0 2px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--t-mut)}
 .t-tr time{color:var(--t-mut);font-size:11.5px}
 .t-tr b{font-size:10.5px;letter-spacing:.06em;padding:1px 6px;border-radius:4px;margin-right:6px;color:var(--c);background:color-mix(in srgb,var(--c) 16%,transparent)}
@@ -555,6 +557,78 @@ th{color:var(--muted);font-weight:600;font-size:12.5px}
   }
 
   return { CFG: CFG, URLS: URLS, DELIST: DELIST, parseFng: parseFng, parseAlt: parseAlt, parseGlob: parseGlob, parseGecko: parseGecko, parseBn: parseBn, parseOkx: parseOkx, parseCal: parseCal, fetchAll: fetchAll, glossCal: glossCal, glossAnn: glossAnn, merge: merge, stable: stable, gate: gate, hhmm: hhmm };
+});
+
+/* Radar thị trường của đội CIO: theo dõi TOÀN BỘ cặp /USDT trên OKX, chia nhóm Top, Meme, Cổ phiếu token hóa.
+   Chỉ ĐỌC dữ liệu công khai. Chỉ nhóm Top (thanh khoản cao) được đội giao dịch giả lập; Meme và Cổ phiếu chỉ QUAN SÁT.
+   Chạy được cả trong app (trình duyệt) và trên máy chủ GitHub (Node). */
+(function (root, factory) { if (typeof module === "object" && module.exports) module.exports = factory(); else root.RADAR = factory(); })(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  var CFG = { minVol: { top: 5e6, meme: 3e5, stock: 1e5 }, topN: 30, watchN: 15, listN: 5, moverN: 3 };
+  var URL = "https://www.okx.com/api/v5/market/tickers?instType=SPOT";
+  /* Stablecoin: không theo dõi như tài sản rủi ro */
+  var STABLE = { USDC: 1, DAI: 1, TUSD: 1, FDUSD: 1, USDE: 1, USDG: 1, PYUSD: 1, USDD: 1, EURC: 1, USDP: 1, USDS: 1, XUSD: 1, RLUSD: 1, BUIDL: 1 };
+  /* Meme: danh sách tự lập (sàn không gắn nhãn meme), có thể thiếu coin mới */
+  var MEME = {}; ("DOGE SHIB PEPE BONK WIF FLOKI TRUMP MEME BOME PNUT POPCAT MOG BRETT TURBO NEIRO ACT GOAT FARTCOIN PENGU MEW MOODENG CAT DOGS HMSTR BABYDOGE WEN SLERF MYRO GIGA SPX FWOG CHILLGUY USELESS LADYS 1000SATS MELANIA BAN PONKE TOSHI DEGEN SATS RATS AIXBT TST MUBARAK BROCCOLI PUMP").split(" ").forEach(function (x) { MEME[x] = 1; });
+  var STOCK_RE = /^x[A-Z][A-Z0-9]{0,6}$/;            /* OKX: cổ phiếu token hóa có tiền tố x thường, ví dụ xAAPL, xTSLA */
+
+  function num(x) { var n = parseFloat(x); return isFinite(n) ? n : null; }
+  function rp(x) { return +x.toPrecision(6); }
+  function classify(base, last, hi, lo) {
+    if (STOCK_RE.test(base)) return "stock";
+    var B = String(base).toUpperCase();
+    if (STABLE[B]) return "stable";
+    if (last != null && hi != null && lo != null && last > 0.97 && last < 1.03 && lo > 0 && hi / lo < 1.006) return "stable";   /* neo giá 1 USD */
+    if (MEME[B]) return "meme";
+    return "top";
+  }
+  /* json của OKX -> [{inst, base, last, ch, vol, cat}] chỉ cặp USDT */
+  function rows(j) {
+    if (!j || String(j.code) !== "0" || !Array.isArray(j.data)) throw new Error("định dạng danh sách giá OKX lạ");
+    var out = [];
+    j.data.forEach(function (x) {
+      var id = String(x.instId || ""); if (!/-USDT$/.test(id)) return;
+      var base = id.slice(0, -5), last = num(x.last), op = num(x.open24h), hi = num(x.high24h), lo = num(x.low24h), vol = num(x.volCcy24h);
+      if (!(last > 0) || vol == null) return;
+      out.push({ inst: id, base: base, last: last, ch: op > 0 ? last / op - 1 : 0, vol: vol, cat: classify(base, last, hi, lo) });
+    });
+    return out;
+  }
+  function byVol(a) { return a.slice().sort(function (p, q) { return q.vol - p.vol; }); }
+  function pick(list, minVol) { return list.filter(function (r) { return r.vol >= minVol; }); }
+  function brief(r) { return { s: r.base, p: rp(r.last), ch: +r.ch.toFixed(4), v: Math.round(r.vol) }; }
+  /* tóm tắt từng nhóm: nhiều giao dịch nhất, tăng mạnh, giảm mạnh (chỉ tính mã đủ thanh khoản tối thiểu của nhóm) */
+  function summarize(rs) {
+    var out = { n: { pairs: rs.length, top: 0, meme: 0, stock: 0, stable: 0 }, g: {} };
+    ["top", "meme", "stock"].forEach(function (c) {
+      var all = rs.filter(function (r) { return r.cat === c; }), ok = pick(all, CFG.minVol[c]);
+      out.n[c] = all.length;
+      var byCh = ok.slice().sort(function (p, q) { return q.ch - p.ch; });
+      out.g[c] = { act: byVol(ok).slice(0, CFG.listN).map(brief), up: byCh.slice(0, CFG.moverN).map(brief), down: byCh.slice(-CFG.moverN).reverse().filter(function (r) { return r.ch < 0; }).map(brief) };
+    });
+    out.n.stable = rs.filter(function (r) { return r.cat === "stable"; }).length;
+    return out;
+  }
+  /* danh sách coin đội GIAO DỊCH giả lập: top N theo khối lượng, cộng nhóm cốt lõi cũ (không bao giờ bỏ BTC) */
+  function tradeUniverse(rs, core) {
+    var top = byVol(pick(rs.filter(function (r) { return r.cat === "top"; }), CFG.minVol.top)).slice(0, CFG.topN).map(function (r) { return r.base; });
+    var u = []; top.concat(core || []).concat(["BTC"]).forEach(function (b) { if (u.indexOf(b) < 0) u.push(b); });
+    return u;
+  }
+  /* danh sách QUAN SÁT (không giao dịch): meme và cổ phiếu token hóa thanh khoản tốt nhất */
+  function watchList(rs) {
+    var o = {}; ["meme", "stock"].forEach(function (c) { o[c] = byVol(pick(rs.filter(function (r) { return r.cat === c; }), CFG.minVol[c])).slice(0, CFG.watchN).map(function (r) { return r.base; }); });
+    return o;
+  }
+  /* quét tín hiệu 4h cho nhóm quan sát bằng cùng chiến lược của đội. okxCandles(base) -> Promise<[{t,o,h,l,c,v}]> (đã đóng) */
+  function watchScan(rs, wl, okxCandles, signalLast, nowIso, H4ms) {
+    var jobs = []; ["meme", "stock"].forEach(function (c) { (wl[c] || []).forEach(function (b) { jobs.push({ c: c, b: b }); }); });
+    var res = [];
+    return Promise.all(jobs.map(function (j) {
+      return okxCandles(j.b).then(function (a) { var s = signalLast(a); if (s) res.push({ sym: j.b, cat: j.c, kieu: s.kieu, diem: +s.diem.toFixed(2), price: rp(s.close), t: nowIso }); }, function () { });
+    })).then(function () { res.sort(function (p, q) { return q.diem - p.diem; }); return res; });
+  }
+  return { CFG: CFG, URL: URL, MEME: MEME, STOCK_RE: STOCK_RE, classify: classify, rows: rows, summarize: summarize, tradeUniverse: tradeUniverse, watchList: watchList, watchScan: watchScan };
 });
 
 </script>
@@ -954,7 +1028,7 @@ th{color:var(--muted);font-weight:600;font-size:12.5px}
     var blocked=S.kill||dd()>=LIM.dd||todayPnl()<=-LIM.dayLoss*S.capital||lossStreak()>=LIM.streak;
     var noLesson=S.closed.filter(function(t){return !t.lesson}).length;
     var nodes=[
-      {n:"Trinh sát",c:"#78a6ff",x:10,y:12,st:(S.auto&&S.auto.on)||RO?"quét 14 coin / nến 4h":(feedLive()?"đọc giá Binance+OKX":"chưa có giá sàn"),col:(feedLive()||RO)?"#3dd68c":"#ffb547"},
+      {n:"Trinh sát",c:"#78a6ff",x:10,y:12,st:(S.auto&&S.auto.on)||RO?"quét top 30 coin + radar / nến 4h":(feedLive()?"đọc giá Binance+OKX":"chưa có giá sàn"),col:(feedLive()||RO)?"#3dd68c":"#ffb547"},
       {n:"Chiến lược gia",c:"#aa90ff",x:350,y:12,st:S.positions.length?"theo dõi "+S.positions.length+" lệnh":"chờ tín hiệu",col:"#ffb547"},
       {n:"Quản lý rủi ro",c:"#ffb547",x:10,y:318,st:blocked?"ĐANG CHẶN":"đang trực",col:blocked?"#ff6b6b":"#3dd68c"},
       {n:"Giao dịch viên",c:"#3dd68c",x:350,y:318,st:S.positions.length?"giữ "+S.positions.length+" lệnh":"nhàn rỗi",col:S.positions.length?"#3dd68c":"#8196ab"}];
@@ -996,7 +1070,7 @@ th{color:var(--muted);font-weight:600;font-size:12.5px}
       var bd=h("tbody");S.positions.forEach(function(p){var hrs=(Date.now()-new Date(p.openedAt).getTime())/36e5;
         bd.appendChild(h("tr",{class:"tmono"},h("td",{text:p.sym}),h("td",{text:String(p.entry)}),h("td",{text:fmtP(px(base(p.sym)))}),h("td",{style:"color:var(--t-"+((px(base(p.sym))||p.entry)>=p.entry?"good":"bad")+")",text:px(base(p.sym))==null?"—":money((px(base(p.sym))-p.entry)*p.qty)}),h("td",{style:"color:var(--t-bad)",text:String(p.stop)}),h("td",{style:"color:var(--t-good)",text:String(p.target)}),h("td",{text:hrs.toFixed(1)+"/"+p.maxHours+"h"})))});
       tb.appendChild(bd);pos.appendChild(tb)}
-    A.appendChild(marketPanel());A.appendChild(pos);R.appendChild(intelPanel());
+    A.appendChild(marketPanel());A.appendChild(pos);R.appendChild(intelPanel());R.appendChild(radarPanel());
     R.appendChild(h("div",{class:"t-p"},h("h3",{},"Đường vốn",h("em",{text:"theo lệnh đóng"})),termCurve()));
     var AVC={"Trinh sát":"#78a6ff","Chiến lược gia":"#aa90ff","Quản lý rủi ro":"#ffb547","Giao dịch viên":"#3dd68c","CIO":"#ff80ad"};
     var tr=h("div",{class:"t-p"},h("h3",{},"Nhật ký quyết định",h("em",{text:"mới nhất trước"})));
@@ -1114,6 +1188,34 @@ th{color:var(--muted);font-weight:600;font-size:12.5px}
     Object.keys(NM).forEach(function(k){var x=I.src&&I.src[k];if(x&&!x.ok)p.appendChild(h("p",{class:"muted sm",style:"margin:4px 0 0;color:var(--t-bad)",text:NM[k]+": "+(x.err||"lỗi")}));if(x&&x.warn)p.appendChild(h("p",{class:"muted sm",style:"margin:4px 0 0;color:var(--t-warn)",text:x.warn}))});
     if(I.src&&I.src.bn&&!I.src.bn.ok)p.appendChild(h("p",{class:"muted sm",text:"Binance thường chặn máy chủ đặt ở Mỹ. Nếu chỉ Binance lỗi thì đội vẫn dùng thông báo của OKX."}));
     p.appendChild(h("p",{class:"muted sm",text:"Cập nhật lần cuối "+vnTime(I.t)+" giờ VN. Chỉ dùng để cảnh báo và tạm dừng mở lệnh mới, không thay luật cứng."}));
+    return p}
+
+  var RAD={sum:null,t:0,busy:false,err:false,tab:"top"};
+  function loadRadar(){
+    if(RAD.busy||Date.now()-RAD.t<45000)return;RAD.busy=true;
+    fetch(RADAR.URL).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}).then(function(j){RAD.sum=RADAR.summarize(RADAR.rows(j));RAD.t=Date.now();RAD.err=false}).catch(function(){RAD.err=true;RAD.t=Date.now()-30000}).then(function(){RAD.busy=false;if(tab==="term")render()})}
+  function usdM(v){return v>=1e9?"$"+(v/1e9).toFixed(1)+" tỷ":v>=1e6?"$"+(v/1e6).toFixed(1)+" tr":"$"+Math.round(v/1e3)+"k"}
+  function radarPanel(){
+    var p=h("div",{class:"t-p"},h("h3",{},"Radar toàn thị trường",h("em",{text:RAD.sum?"OKX · "+RAD.sum.n.pairs+" cặp USDT":"OKX"})));
+    loadRadar();
+    if(!RAD.sum){p.appendChild(h("p",{class:"empty",text:RAD.err?"Chưa tải được danh sách giá OKX. Kiểm tra mạng hoặc VPN.":"Đang tải giá toàn thị trường..."}));return p}
+    var n=RAD.sum.n,tabs=h("div",{class:"t-tabs"}),NM={top:"Top ("+n.top+")",meme:"Meme ("+n.meme+")",stock:"Cổ phiếu ("+n.stock+")"};
+    ["top","meme","stock"].forEach(function(k){tabs.appendChild(h("button",{class:"t-tb"+(RAD.tab===k?" on":""),onclick:function(){RAD.tab=k;render()},text:NM[k]}))});
+    p.appendChild(tabs);
+    p.appendChild(h("p",{class:"muted sm",style:"margin:6px 0",text:RAD.tab==="top"?"Nhóm đội GIAO DỊCH giả lập (30 coin khối lượng lớn nhất cộng 14 coin cốt lõi).":RAD.tab==="meme"?"Chỉ QUAN SÁT, đội không giao dịch meme. Danh sách meme do mình tự lập nên có thể thiếu coin mới.":"Cổ phiếu token hóa của OKX (mã dạng xAAPL). Chỉ QUAN SÁT. Giá có thể lệch giá cổ phiếu gốc khi thị trường Mỹ đóng cửa."}));
+    var g=RAD.sum.g[RAD.tab];
+    function list(title,a,showV){p.appendChild(h("h4",{class:"t-sub",text:title}));
+      if(!a.length){p.appendChild(h("p",{class:"empty",text:"Không có mã đủ thanh khoản."}));return}
+      a.forEach(function(x){p.appendChild(h("div",{class:"t-rw tmono"},h("b",{text:x.s}),h("span",{style:"color:var(--t-mut)",text:showV?usdM(x.v):fmtP(x.p)}),h("span",{style:"color:var(--t-"+(x.ch>0?"good":x.ch<0?"bad":"mut")+")",text:(x.ch>=0?"+":"")+(x.ch*100).toFixed(1)+"%"})))})}
+    list("Giao dịch nhiều nhất (24 giờ)",g.act,true);list("Tăng mạnh nhất",g.up,false);list("Giảm mạnh nhất",g.down,false);
+    if(RAD.tab!=="top"){
+      p.appendChild(h("h4",{class:"t-sub",text:"Tín hiệu quan sát từ máy chủ (nến 4 giờ)"}));
+      var w=S.radar&&S.radar.watch?S.radar.watch.filter(function(x){return x.cat===RAD.tab}):null;
+      if(!S.radar)p.appendChild(h("p",{class:"empty",text:RO?"Máy chủ chưa quét quan sát. Chạy workflow một lần.":"Cần \"Máy chủ GitHub (24/7)\" ở tab Luật để quét tín hiệu."}));
+      else if(!w.length)p.appendChild(h("p",{class:"empty",text:"Nến 4 giờ gần nhất ("+vnTime(S.radar.t)+" giờ VN) không có tín hiệu nào ở nhóm này."}));
+      else w.forEach(function(x){p.appendChild(h("div",{class:"t-tr"},h("time",{class:"tmono",text:vnTime(x.t)}),h("span",{},h("b",{style:"--c:#78a6ff",text:x.sym.toUpperCase()}),x.kieu+" · giá "+fmtP(x.price))))});
+    }
+    p.appendChild(h("p",{class:"muted sm",style:"margin:8px 0 0",text:"Giá tải trực tiếp từ OKX, làm mới khoảng 1 phút. Chỉ đọc, không đặt lệnh."}));
     return p}
   function marketPanel(){
     var p=h("div",{class:"t-p t-tab"},h("h3",{},"Thị trường · giá thật",h("em",{style:feedLive()?"":"color:var(--t-warn)",text:feedLabel()})));
