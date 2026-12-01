@@ -1,26 +1,211 @@
-name: doi-cio-chay-may-chu
-on:
-  schedule:
-    - cron: "*/15 * * * *"
-  workflow_dispatch:
-permissions:
-  contents: write
-concurrency:
-  group: doi-cio
-  cancel-in-progress: false
-jobs:
-  chay:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Chay doi (chi gia lap)
-        run: |
-          cp runner.txt runner.js
-          node runner.js
-      - name: Ghi so
-        run: |
-          git config user.name "doi-cio-bot"
-          git config user.email "doi-cio-bot@users.noreply.github.com"
-          git add state.json
-          if git diff --cached --quiet; then echo "Khong co thay doi"; else git commit -m "Cap nhat so gia lap" && git push; fi
+/* Đội CIO: chương trình chạy trên máy chủ GitHub. Gồm lõi dùng chung và phần chạy. Chỉ GIẢ LẬP. */
+const CIO = (function () { const module = { exports: {} };
+/* Lõi dùng chung của đội CIO: luật cứng, chiến lược, quét thị trường, canh lệnh.
+   Chạy giống hệt nhau trong app (trình duyệt) và trên máy chủ GitHub (Node). Chỉ GIẢ LẬP, không có mã đặt lệnh thật. */
+(function (root, factory) { if (typeof module === "object" && module.exports) module.exports = factory(); else root.CIO = factory(); })(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  var LIM = { riskPct: .01, riskMeme: .005, capPct: .25, capMeme: .10, maxPos: 2, maxMeme: 1, memeTotal: .20, dayLoss: .03, streak: 3, dd: .15, fee: .001 };
+  var SLIP = 0.001, H4 = 4 * 3600e3, M1 = 60000, FAR = 0.02, LATE_MS = 60 * M1;
+  var UNIVERSE = ["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "AVAX", "LINK", "DOT", "LTC", "TRX", "BCH", "NEAR", "ATOM"];
+  var money = function (n) { return (n < 0 ? "-" : "") + "$" + Math.abs(n).toFixed(2); };
+  var pct = function (n) { return (n * 100).toFixed(1) + "%"; };
+  var dayOf = function (iso) { return iso.slice(0, 10); };
+
+  /* ---- sổ ---- */
+  function fresh() { return { v: 1, capital: 1000, peak: 1000, kill: false, pausedAck: 0, positions: [], closed: [], lessons: [], nextId: 1, log: [], auto: { on: false, lastNen: 0, event: false } }; }
+  function note(S, who, text, nowIso) { if (!S.log) S.log = []; S.log.push({ t: nowIso, who: who, text: text }); if (S.log.length > 150) S.log = S.log.slice(-150); }
+  function todayPnl(S, nowIso) { var d = dayOf(nowIso); return S.closed.filter(function (t) { return dayOf(t.closedAt) === d; }).reduce(function (a, t) { return a + t.pnl; }, 0); }
+  function lossStreak(S) { var n = 0; for (var i = S.closed.length - 1; i >= 0; i--) { if (S.closed[i].pnl < 0) n++; else break; } return Math.max(0, n - S.pausedAck); }
+  function dd(S) { return S.peak > 0 ? (S.peak - S.capital) / S.peak : 0; }
+  function openCost(S) { return S.positions.reduce(function (a, p) { return a + p.notional; }, 0); }
+  function memeCost(S) { return S.positions.filter(function (p) { return p.meme; }).reduce(function (a, p) { return a + p.notional; }, 0); }
+
+  /* ---- luật cứng ---- */
+  function riskCheck(S, d, nowIso) {
+    var out = [], ok = true;
+    function add(pass, text) { out.push({ pass: pass, text: text }); if (!pass) ok = false; }
+    var e = +d.entry, s = +d.stop, t = +d.target, hrs = +d.maxHours;
+    var valid = e > 0 && s > 0 && t > 0 && s < e && t > e;
+    add(valid, valid ? "Giá hợp lệ: cắt lỗ dưới giá vào, chốt lời trên giá vào" : "Giá không hợp lệ: cắt lỗ phải thấp hơn giá vào, chốt lời phải cao hơn");
+    if (!valid) return { ok: false, checks: out };
+    add(!S.kill, S.kill ? "Nút dừng khẩn đang bật" : "Nút dừng khẩn đang tắt");
+    add(dd(S) < LIM.dd, "Sụt vốn từ đỉnh " + pct(dd(S)) + " (ngưỡng ngắt " + pct(LIM.dd) + ")");
+    add(todayPnl(S, nowIso) > -LIM.dayLoss * S.capital, "Lãi lỗ hôm nay " + money(todayPnl(S, nowIso)) + " (dừng nếu lỗ quá " + pct(LIM.dayLoss) + ")");
+    add(lossStreak(S) < LIM.streak, "Chuỗi lệnh lỗ liên tiếp: " + lossStreak(S) + " (dừng ở " + LIM.streak + ")");
+    add(S.positions.length < LIM.maxPos, "Số vị thế đang mở: " + S.positions.length + "/" + LIM.maxPos);
+    if (d.meme) { var nm = S.positions.filter(function (p) { return p.meme; }).length; add(nm < LIM.maxMeme, "Meme đang mở: " + nm + "/" + LIM.maxMeme); }
+    add(!!d.btcOk, "BTC đang trên đường EMA50 khung 4 giờ" + (d.btcAuto ? "" : " (bạn tự tích)"));
+    add(!d.event, "Không nằm trong 30 phút quanh CPI hoặc FOMC");
+    if (d.meme) { add(!!d.memeAge, "Meme đã niêm yết trên 7 ngày"); add(!d.pumped, "Meme không vừa tăng mạnh 24 giờ"); }
+    add(hrs > 0, "Có thời hạn giữ tối đa (lối thoát thứ ba)");
+    var rp = d.meme ? LIM.riskMeme : LIM.riskPct, cp = d.meme ? LIM.capMeme : LIM.capPct;
+    var riskAmt = S.capital * rp, qty = riskAmt / (e - s), notional = qty * e, capped = false;
+    if (notional > cp * S.capital) { notional = cp * S.capital; qty = notional / e; capped = true; riskAmt = qty * (e - s); }
+    if (d.meme) { var room = LIM.memeTotal * S.capital - memeCost(S); add(room > 0, "Tổng vốn meme còn chỗ: $" + Math.max(0, room).toFixed(0)); if (room < notional) { notional = Math.max(0, room); qty = notional / e; riskAmt = qty * (e - s); } }
+    var free = S.capital - openCost(S);
+    add(notional <= free, "Đủ tiền mặt: cần " + money(notional) + ", còn " + money(free));
+    var rr = (t - e) / (e - s);
+    return { ok: ok, checks: out, qty: qty, notional: notional, riskAmt: riskAmt, capped: capped, rr: rr, entry: e, stop: s, target: t };
+  }
+  function openPosition(S, d, v, nowIso) {
+    S.positions.push({ id: "L-" + (S.nextId++), sym: String(d.sym).toUpperCase().trim(), meme: !!d.meme, entry: v.entry, stop: v.stop, target: v.target, qty: v.qty, notional: v.notional, riskAmt: v.riskAmt,
+      openedAt: nowIso, maxHours: +d.maxHours, strategy: d.strategy, tf: d.tf, prob: isFinite(parseFloat(d.prob)) ? parseFloat(d.prob) : null, why: (d.why || "").slice(0, 300), wrong: (d.wrong || "").slice(0, 300), auto: !!d.auto });
+    var np = S.positions[S.positions.length - 1];
+    note(S, "Giao dịch viên", "Ghi lệnh giả lập " + np.id + " " + np.sym + ", trị giá " + money(np.notional) + ", cắt lỗ " + np.stop + ", chốt lời " + np.target, nowIso);
+    return np;
+  }
+  function closePosition(S, id, price, reason, nowIso) {
+    var i = S.positions.findIndex(function (p) { return p.id === id; }); if (i < 0) return null; var p = S.positions[i];
+    var fee = LIM.fee * (p.qty * p.entry + p.qty * price), pnl = p.qty * (price - p.entry) - fee, R = p.riskAmt > 0 ? pnl / p.riskAmt : 0;
+    var t = { id: p.id, sym: p.sym, meme: p.meme, entry: p.entry, exit: price, qty: p.qty, pnl: pnl, R: R, fee: fee, reason: reason, openedAt: p.openedAt, closedAt: nowIso,
+      strategy: p.strategy, tf: p.tf, prob: p.prob, why: p.why, wrong: p.wrong, lesson: null };
+    S.closed.push(t);
+    S.positions.splice(i, 1); S.capital += pnl; if (S.capital > S.peak) S.peak = S.capital;
+    note(S, "Giao dịch viên", "Đóng " + p.id + " " + p.sym + " (" + reason + "): " + money(pnl) + ", " + R.toFixed(2) + " R. Vốn giờ " + money(S.capital), nowIso);
+    if (lossStreak(S) >= LIM.streak) note(S, "Quản lý rủi ro", "Chặn lệnh mới: " + LIM.streak + " lệnh lỗ liên tiếp, chờ bạn xem", nowIso);
+    else if (todayPnl(S, nowIso) <= -LIM.dayLoss * S.capital) note(S, "Quản lý rủi ro", "Chặn lệnh mới tới hết ngày UTC: lỗ hôm nay chạm " + pct(LIM.dayLoss), nowIso);
+    else if (dd(S) >= LIM.dd) note(S, "Quản lý rủi ro", "Ngắt mạch: vốn sụt " + pct(dd(S)) + " từ đỉnh", nowIso);
+    return t;
+  }
+
+  /* ---- chỉ báo và chiến lược (giống phần demo) ---- */
+  function emaArr(x, n) { var k = 2 / (n + 1), o = [], e = null; for (var i = 0; i < x.length; i++) { if (i < n - 1) { o.push(null); continue; } if (e === null) { var s = 0; for (var j = i - n + 1; j <= i; j++) s += x[j]; e = s / n; } else e = x[i] * k + e * (1 - k); o.push(e); } return o; }
+  function atrAt(c, i, n) { var s = 0; for (var j = i - n + 1; j <= i; j++) s += Math.max(c[j].h - c[j].l, Math.abs(c[j].h - c[j - 1].c), Math.abs(c[j].l - c[j - 1].c)); return s / n; }
+  /* c: các nến ĐÃ ĐÓNG, cũ trước mới sau. Trả về tín hiệu ở nến cuối, hoặc null. */
+  function signalLast(c) {
+    var n = c.length, i = n - 1; if (n < 60) return null;
+    var cl = c.map(function (x) { return x.c; }), e20 = emaArr(cl, 20)[i], e50 = emaArr(cl, 50)[i]; if (e50 === null || e20 === null) return null;
+    var x = c[i], hi = 0, vs = 0; for (var j = i - 20; j < i; j++) { hi = Math.max(hi, c[j].h); vs += c[j].v; } vs /= 20;
+    var a = atrAt(c, i, 14); if (!(a > 0)) return null;
+    if (x.c > hi && x.v > 1.5 * vs && x.c > e50) return { kieu: "Phá vỡ đỉnh 20 nến + khối lượng", atr: a, diem: x.v / vs, close: x.c };
+    if (e20 > e50 && x.c > e50 && x.l <= e20 * 1.005 && x.c > e20) return { kieu: "Hồi về EMA trong xu hướng tăng", atr: a, diem: 1, close: x.c };
+    return null;
+  }
+  function btcTrendOk(c) { if (c.length < 51) return false; var cl = c.map(function (x) { return x.c; }); var e = emaArr(cl, 50); return cl[cl.length - 1] > e[e.length - 1]; }
+  function closedOnly(bars, nowMs, ms) { return bars.filter(function (k) { return k.t + ms <= nowMs; }); }
+
+  /* ---- quét một lần mỗi nến 4 giờ ----
+     ctx: { nowMs, klines(coin, "4h", {limit}) -> Promise<[{t,o,h,l,c,v}]>, price(coin) -> số hoặc null, universe? }
+     Chỉ hành động trong 60 phút đầu của nến mới; trễ hơn thì bỏ nến đó (không mua đuổi). */
+  function scanTick(S, ctx) {
+    if (!S.auto) S.auto = { on: false, lastNen: 0, event: false };
+    var nowMs = ctx.nowMs, nen = Math.floor(nowMs / H4), nowIso = new Date(nowMs).toISOString(), prev = S.auto.lastNen || 0;
+    if (prev >= nen) return Promise.resolve(null);
+    if (nowMs - nen * H4 > LATE_MS) { S.auto.lastNen = nen; note(S, "Trinh sát", "Bỏ nến 4 giờ này vì app mở trễ quá 60 phút sau khi nến mở, không mua đuổi", nowIso); return Promise.resolve({ skipped: true, opened: 0 }); }
+    var uni = ctx.universe || UNIVERSE, fails = 0, data = {};
+    return Promise.all(uni.map(function (b) {
+      return ctx.klines(b, "4h", { limit: 120 }).then(function (a) { data[b] = closedOnly(a, nowMs, H4); }, function () { fails++; });
+    })).then(function () {
+      if (fails > uni.length / 2) return { error: true, opened: 0 };       /* mạng lỗi: thử lại ở lần sau, chưa dùng nến này */
+      S.auto.lastNen = nen;
+      var sigs = [], scanned = 0;
+      uni.forEach(function (b) { var c = data[b]; if (!c || c.length < 60) return; scanned++; var s = signalLast(c); if (s) { s.sym = b; sigs.push(s); } });
+      var btcOk = data.BTC ? btcTrendOk(data.BTC) : false;
+      note(S, "Trinh sát", "Quét " + scanned + " coin lớn, nến 4 giờ vừa đóng: " + sigs.length + " tín hiệu" + (data.BTC ? (btcOk ? ", BTC đang trên EMA50" : ", BTC dưới EMA50") : ""), nowIso);
+      sigs.sort(function (p, q) { return q.diem - p.diem; });
+      var opened = 0;
+      sigs.slice(0, 3).forEach(function (sg) {
+        note(S, "Chiến lược gia", "Chọn " + sg.sym + ": " + sg.kieu, nowIso);
+        if (S.positions.some(function (p) { return p.sym === sg.sym; })) { note(S, "Quản lý rủi ro", "Bỏ " + sg.sym + ": đang giữ lệnh coin này", nowIso); return; }
+        var px = ctx.price(sg.sym); if (!(px > 0)) px = sg.close;
+        if (px > sg.close * (1 + FAR)) { note(S, "Quản lý rủi ro", "Bỏ " + sg.sym + ": giá đã đi xa hơn " + pct(FAR) + " so với nến tín hiệu, không mua đuổi", nowIso); return; }
+        var rp = function (x) { return +x.toPrecision(6); }, entry = rp(px * (1 + SLIP)), a = sg.atr;
+        var d = { sym: sg.sym, entry: entry, stop: rp(entry - 2 * a), target: rp(entry + 3 * a), maxHours: 48, btcOk: btcOk, btcAuto: true, event: !!S.auto.event, meme: false, tf: "4h", strategy: sg.kieu, auto: true,
+          why: "Tín hiệu tự động: " + sg.kieu, wrong: "Giá thủng cắt lỗ 2 ATR" };
+        var v = riskCheck(S, d, nowIso);
+        if (!v.ok) { var f = v.checks.filter(function (k) { return !k.pass; })[0]; note(S, "Quản lý rủi ro", "Từ chối " + sg.sym + ": " + f.text, nowIso); return; }
+        note(S, "Quản lý rủi ro", "Duyệt " + sg.sym + ": đạt " + v.checks.length + "/" + v.checks.length + " luật", nowIso);
+        openPosition(S, d, v, nowIso); opened++;
+      });
+      return { scanned: scanned, signals: sigs.length, opened: opened };
+    });
+  }
+
+  /* ---- canh lệnh đang mở bằng nến 1 phút ----
+     ctx: { nowMs, klines(coin, "1m", {start, limit}), price(coin) }. Trả về Promise<số lệnh đã đóng>. */
+  function klinesSince(ctx, b, start) {
+    var out = [];
+    function page(from, n) { return ctx.klines(b, "1m", { start: from, limit: 1000 }).then(function (a) { a.forEach(function (k) { out.push(k); }); if (a.length >= 1000 && n < 6) return page(a[a.length - 1].t + M1, n + 1); return out; }); }
+    return page(start, 0);
+  }
+  function checkOne(S, ctx, id) {
+    var p = S.positions.find(function (x) { return x.id === id; }); if (!p) return Promise.resolve(false);
+    var b = String(p.sym).toUpperCase().replace(/[\/\-_ ]/g, "").replace(/USDT$/, ""), nowIso = new Date(ctx.nowMs).toISOString();
+    var open = new Date(p.openedAt).getTime(), start = p.checkedTo || Math.ceil(open / M1) * M1;
+    return klinesSince(ctx, b, start).then(function (bars) {
+      bars = bars.filter(function (k) { return k.t + M1 <= ctx.nowMs; });
+      for (var i = 0; i < bars.length; i++) {
+        var k = bars[i];
+        if (k.o <= p.stop) { closePosition(S, p.id, k.o * (1 - SLIP), "Chạm cắt lỗ", nowIso); return true; }
+        if (k.l <= p.stop) { closePosition(S, p.id, p.stop * (1 - SLIP), "Chạm cắt lỗ", nowIso); return true; }
+        if (k.h >= p.target) { closePosition(S, p.id, p.target, "Chạm chốt lời", nowIso); return true; }
+      }
+      if (bars.length) p.checkedTo = bars[bars.length - 1].t + M1;
+      return false;
+    }, function () {
+      var m = ctx.price(b); if (m == null) return false;               /* không lấy được nến: kiểm bằng giá hiện tại */
+      if (m <= p.stop) { closePosition(S, p.id, m * (1 - SLIP), "Chạm cắt lỗ", nowIso); return true; }
+      if (m >= p.target) { closePosition(S, p.id, p.target, "Chạm chốt lời", nowIso); return true; }
+      return false;
+    }).then(function (closed) {
+      if (closed || !S.positions.some(function (x) { return x.id === id; })) return !!closed;
+      var q = S.positions.find(function (x) { return x.id === id; }), held = (ctx.nowMs - new Date(q.openedAt).getTime()) / 36e5, m = ctx.price(b);
+      if (held > q.maxHours && m != null) { closePosition(S, q.id, m * (1 - SLIP), "Hết thời hạn giữ", nowIso); return true; }
+      return false;
+    });
+  }
+  function checkPositions(S, ctx) {
+    var ids = S.positions.map(function (p) { return p.id; }), n = 0;
+    return ids.reduce(function (pr, id) { return pr.then(function () { return checkOne(S, ctx, id).then(function (c) { if (c) n++; }); }); }, Promise.resolve()).then(function () { return n; });
+  }
+
+  return { LIM: LIM, SLIP: SLIP, UNIVERSE: UNIVERSE, money: money, pct: pct, fresh: fresh, note: note, todayPnl: todayPnl, lossStreak: lossStreak, dd: dd, openCost: openCost, memeCost: memeCost,
+    riskCheck: riskCheck, openPosition: openPosition, closePosition: closePosition, emaArr: emaArr, atrAt: atrAt, signalLast: signalLast, btcTrendOk: btcTrendOk,
+    scanTick: scanTick, checkPositions: checkPositions };
+});
+
+return module.exports; })();
+/* Chạy trên máy chủ GitHub Actions mỗi 15 phút: canh lệnh, quét thị trường mỗi nến 4 giờ, ghi sổ state.json. Chỉ GIẢ LẬP. */
+const fs = require("fs");
+const STATE = "state.json", STOPF = "dung_khan_cap.txt";
+const BN = ["https://data-api.binance.vision", "https://api.binance.com"];      /* máy chủ GitHub ở Mỹ: Binance chặn IP Mỹ ở api.binance.com nên ưu tiên cổng dữ liệu công khai */
+const sig = () => (typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined);
+async function getJ(url) { const r = await fetch(url, { signal: sig() }); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }
+async function bn(path) { let err; for (const h of BN) { try { return await getJ(h + path); } catch (e) { err = e; } } throw err; }
+const rows = (a) => a.map((k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
+async function klines(b, iv, o) {
+  o = o || {};
+  try { return rows(await bn("/api/v3/klines?symbol=" + b + "USDT&interval=" + iv + (o.start ? "&startTime=" + o.start : "") + "&limit=" + (o.limit || 500))); }
+  catch (e) {
+    if (iv !== "4h") throw e;                                                      /* nến 4 giờ có phương án dự phòng từ OKX */
+    const j = await getJ("https://www.okx.com/api/v5/market/candles?instId=" + b + "-USDT&bar=4H&limit=" + Math.min(o.limit || 100, 100));
+    return rows((j.data || []).slice().reverse());
+  }
+}
+async function ticker(b) {
+  try { const x = await bn("/api/v3/ticker/price?symbol=" + b + "USDT"); const p = parseFloat(x.price); if (p > 0) return p; } catch (e) {}
+  try { const j = await getJ("https://www.okx.com/api/v5/market/ticker?instId=" + b + "-USDT"); const p = parseFloat(j.data[0].last); if (p > 0) return p; } catch (e) {}
+  return null;
+}
+const baseOf = (s) => String(s).toUpperCase().replace(/[\/\-_ ]/g, "").replace(/USDT$/, "");
+async function main() {
+  let S; try { S = JSON.parse(fs.readFileSync(STATE, "utf8")); if (!S || S.v !== 1) throw new Error("sổ lạ"); } catch (e) { S = CIO.fresh(); }
+  if (!S.auto) S.auto = { on: true, lastNen: 0, event: false }; S.auto.on = true;
+  const strip = () => { const c = JSON.parse(JSON.stringify(S)); delete c.meta; return JSON.stringify(c); };
+  const nowMs = Date.now(), nowIso = new Date(nowMs).toISOString();
+  const before = strip();
+  const stop = fs.existsSync(STOPF) && /STOP/i.test(fs.readFileSync(STOPF, "utf8"));
+  if (stop !== !!S.kill) { S.kill = stop; CIO.note(S, "Quản lý rủi ro", stop ? "File dung_khan_cap.txt có chữ STOP: DỪNG KHẨN, không mở lệnh mới" : "Đã bỏ dừng khẩn (file STOP không còn)", nowIso); }
+  const coins = new Set(CIO.UNIVERSE); S.positions.forEach((p) => coins.add(baseOf(p.sym)));
+  const px = {}; await Promise.all([...coins].map(async (b) => { px[b] = await ticker(b); }));
+  const got = Object.values(px).filter((x) => x != null).length;
+  const ctx = { nowMs, klines, price: (b) => (px[b] == null ? null : px[b]) };
+  const closed = await CIO.checkPositions(S, ctx);
+  const scan = await CIO.scanTick(S, ctx);
+  const changed = strip() !== before;
+  if (!S.meta) S.meta = {};
+  const stale = !S.meta.t || nowMs - new Date(S.meta.t).getTime() > 6 * 3600e3;
+  if (changed || stale) { S.meta.t = nowIso; S.meta.runner = "github-actions"; fs.writeFileSync(STATE, JSON.stringify(S)); }
+  console.log(JSON.stringify({ gia: got + "/" + coins.size, daDong: closed, quet: scan, ghiSo: changed || stale, vonUSD: +S.capital.toFixed(2), lenhMo: S.positions.length, dungKhan: S.kill }));
+}
+module.exports = main();
